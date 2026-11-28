@@ -329,6 +329,7 @@ function bumpReason(why) {
 
 async function runSlot(slot) {
   let attempt = 0;
+  let failStreak = 0;
   while (Date.now() < deadline) {
     attempt++;
     totalAttempts++;
@@ -338,7 +339,22 @@ async function runSlot(slot) {
     // clear stage set of closed conn so groups don't grow stale
     connStages.delete(connIdx);
     if (Date.now() >= deadline) break;
-    await new Promise((res) => setTimeout(res, 300 + Math.random() * 900));
+
+    // success = handshake completed AND lived > 5s (not an instant error)
+    const success = r.ok && r.lived > 5000;
+    if (success) {
+      failStreak = 0;
+      await new Promise((res) => setTimeout(res, 300 + Math.random() * 900));
+    } else {
+      // exponential backoff on failures — don't hammer a rate-limited server
+      failStreak++;
+      const delay = Math.min(30000, 1000 * Math.pow(2, Math.min(failStreak, 5)));
+      const jitter = delay * (0.5 + Math.random() * 0.5);
+      if (failStreak <= 6 || failStreak % 10 === 0) {
+        console.log(`  [slot ${slot}] fail#${failStreak}, backoff ${Math.round(jitter / 1000)}s`);
+      }
+      await new Promise((res) => setTimeout(res, jitter));
+    }
   }
 }
 
@@ -359,26 +375,32 @@ const statTimer = setInterval(() => {
   scheduleWrite(0);
 }, 5000);
 
-// rotation pass: close duplicates so they reconnect to new rooms
+// rotation pass: close a FEW duplicates so they reconnect to new rooms.
+// Gentle on purpose — aggressive closing triggers rate-limit reconnect storms.
+const MAX_CLOSE_PER_PASS = Math.max(4, Math.floor(args.conns / 15));
 const rotateTimer = setInterval(() => {
   if (Date.now() >= deadline) return;
   const groups = findDuplicates();
   let closed = 0;
+  // flatten duplicates: keep the one with most stages in each group
+  const toClose = [];
   for (const group of groups) {
     if (group.length < 2) continue;
-    // keep the connection with the most stages (most established), close rest
     group.sort((a, b) => (connStages.get(b)?.size || 0) - (connStages.get(a)?.size || 0));
-    for (let i = 1; i < group.length; i++) {
-      const ctl = connCtl.get(group[i]);
-      if (ctl) {
-        ctl.close("rotate");
-        closed++;
-      }
+    for (let i = 1; i < group.length; i++) toClose.push(group[i]);
+  }
+  // close at most MAX_CLOSE_PER_PASS per pass (prefer freshest = fewest stages)
+  toClose.sort((a, b) => (connStages.get(a)?.size || 0) - (connStages.get(b)?.size || 0));
+  for (const cid of toClose.slice(0, MAX_CLOSE_PER_PASS)) {
+    const ctl = connCtl.get(cid);
+    if (ctl) {
+      ctl.close("rotate");
+      closed++;
     }
   }
   if (closed > 0) {
     rotations++;
-    console.log(`  [rotate] closed ${closed} duplicate connections (groups=${groups.length})`);
+    console.log(`  [rotate] closed ${closed}/${toClose.length} duplicates (groups=${groups.length}, live=${connCtl.size})`);
   }
 }, args.rotateEvery * 1000);
 
