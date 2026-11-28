@@ -129,7 +129,8 @@ function completedRows() {
       players_count: r.players_count,
       total_gain: r.total_gain != null ? r.total_gain : 0,
       crash_coef: r.crash_coef,
-    }));
+    }))
+    .sort((a, b) => a.stageId - b.stageId); // ascending by stageId
 }
 
 function toCSV() {

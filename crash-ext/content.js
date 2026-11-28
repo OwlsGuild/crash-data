@@ -294,7 +294,8 @@
         // last-resort: completed round with unknown gain → 0
         if (r.total_gain == null) r.total_gain = 0;
         return true;
-      });
+      })
+      .sort((a, b) => a.stageId - b.stageId); // ascending by stageId
 
   const toCSV = () => {
     const lines = [COLUMNS.join(",")];
