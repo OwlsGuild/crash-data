@@ -2,23 +2,24 @@ name: collect-crash-data
 
 on:
   schedule:
-    # every 6 hours — each run collects ~5h50m, ~10 min gap between runs
-    - cron: "0 */6 * * *"
+    # every 5 hours on the hour (UTC): 00, 05, 10, 15, 20
+    # each run collects for 5h → contiguous coverage of the whole day
+    - cron: "0 */5 * * *"
   workflow_dispatch:
     inputs:
       minutes:
         description: "Collection duration (minutes)"
         required: false
-        default: "30"
+        default: "300"
       conns:
         description: "Parallel WebSocket connections"
         required: false
-        default: "50"
+        default: "100"
 
 permissions:
   contents: write
 
-# one collection at a time; queued, not cancelled
+# one collection at a time; overlapping runs queue instead of cancelling
 concurrency:
   group: crash-collect
   cancel-in-progress: false
@@ -26,7 +27,7 @@ concurrency:
 jobs:
   collect:
     runs-on: ubuntu-latest
-    # GitHub hard limit is 360 min; scheduled runs use 350
+    # 300 min collect + setup/commit margin; GitHub hard limit is 360
     timeout-minutes: 360
     steps:
       - name: Checkout
@@ -37,28 +38,31 @@ jobs:
         with:
           node-version: "22"
 
-      - name: Collect data
+      - name: Collect data (5h)
         env:
-          MINUTES: ${{ github.event.inputs.minutes || '350' }}
-          CONNS: ${{ github.event.inputs.conns || '50' }}
+          MINUTES: ${{ github.event.inputs.minutes || '300' }}
+          CONNS: ${{ github.event.inputs.conns || '100' }}
         run: |
-          echo "Collecting for ${MINUTES} min with ${CONNS} connections..."
+          STAMP="$(date -u +%Y-%m-%d_%H-%M)"
+          OUT="data/crash_${STAMP}.csv"
+          echo "Collecting ${MINUTES} min with ${CONNS} connections → ${OUT} (+ data/crash_all.csv)"
           node multi-room-collector.mjs \
             --conns "${CONNS}" \
             --minutes "${MINUTES}" \
-            --out data/crash_all.csv \
-            --merge
+            --out "${OUT}" \
+            --merge-from data/crash_all.csv \
+            --also data/crash_all.csv
 
       - name: Commit results
         run: |
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           mkdir -p data
-          git add data/crash_all.csv
+          git add data
           if git diff --staged --quiet; then
             echo "No changes to commit"
           else
             ROWS=$(($(wc -l < data/crash_all.csv) - 1))
-            git commit -m "data: collect ${ROWS} rounds ($(date -u +%Y-%m-%dT%H:%M:%SZ))"
+            git commit -m "data: collect ${ROWS} total rounds ($(date -u +%Y-%m-%dT%H:%M:%SZ))"
             git push
           fi

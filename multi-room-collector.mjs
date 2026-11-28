@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 /**
- * Multi-room 1xBet Crash collector → CSV (with room rotation)
+ * Multi-room 1xBet Crash collector → CSV (room rotation + room_id attribution)
  *
  * Strategy (coupon-collector with duplicate recycling):
  *  1. Open N parallel SignalR connections (server assigns random rooms)
@@ -11,9 +11,25 @@
  *     → lands on a (probably new) room
  *  4. Repeat until no duplicates remain → we hold max unique rooms
  *
+ * room_id attribution (guaranteed correct because a stageId identifies
+ * exactly one round globally, and only connections on that round's room
+ * ever receive its events):
+ *  - first connection to observe a stageId claims it for its room
+ *  - if a stage later shows up on a connection attributed to a different
+ *    room → the two room ids are the same physical room → union-find merge
+ *
  * Usage:
+ *   node multi-room-collector.mjs --conns 140 --minutes 300 \
+ *     --out data/crash_2026-11-29_00-00.csv \
+ *     --merge-from data/crash_all.csv --also data/crash_all.csv
  *   node multi-room-collector.mjs --conns 140 --minutes 10 --out crash_all.csv --merge
- *   node multi-room-collector.mjs --conns 140 --minutes 10 --out crash_all.csv --stamp
+ *
+ * Outputs:
+ *   --out   file written with THIS run's live rows only (when --also given,
+ *           otherwise full in-memory set — old behaviour)
+ *   --also  second file written with seeded + live rows (cumulative)
+ *   --merge-from <path>  seed memory from an existing CSV
+ *   --merge  shorthand: seed from --out (old behaviour)
  */
 import { writeFile, mkdir, readFile } from "node:fs/promises";
 import { dirname, resolve } from "node:path";
@@ -23,7 +39,7 @@ const QUERY =
   "ref=36&gr=666&whence=55&fcountry=85&appGuid=games-web-host-b2c-web-v3&lng=fa&v=1.5";
 const HUB = `wss://ir.1xbet.com/games-frame/sockets/crash?${QUERY}`;
 
-const COLUMNS = ["stageId", "bets_amount", "players_count", "total_gain", "crash_coef"];
+const COLUMNS = ["stageId", "bets_amount", "players_count", "total_gain", "crash_coef", "room_id"];
 
 // ---------- args ----------
 function parseArgs(argv) {
@@ -34,6 +50,8 @@ function parseArgs(argv) {
     stamp: false,
     verbose: false,
     merge: false,
+    mergeFrom: null,
+    also: null,
     rotateEvery: 25, // seconds between duplicate-recycling passes
   };
   for (let i = 0; i < argv.length; i++) {
@@ -43,12 +61,15 @@ function parseArgs(argv) {
     else if (a === "--out") out.out = argv[++i];
     else if (a === "--stamp") out.stamp = true;
     else if (a === "--merge") out.merge = true;
+    else if (a === "--merge-from") out.mergeFrom = argv[++i];
+    else if (a === "--also") out.also = argv[++i];
     else if (a === "--rotate-every") out.rotateEvery = Number(argv[++i]) || out.rotateEvery;
     else if (a === "--verbose" || a === "-v") out.verbose = true;
     else if (a === "--help" || a === "-h") {
       console.log(
         "Usage: node multi-room-collector.mjs [--conns N] [--minutes M] [--out file.csv]\n" +
-        "       [--stamp] [--merge] [--rotate-every SEC] [--verbose]",
+        "       [--stamp] [--merge] [--merge-from path] [--also path]\n" +
+        "       [--rotate-every SEC] [--verbose]",
       );
       process.exit(0);
     }
@@ -72,6 +93,74 @@ const rounds = new Map(); // stageId -> row
 const order = [];
 const connStages = new Map(); // connIdx -> Set(stageId)  — for duplicate detection
 const connCtl = new Map(); // connIdx -> { close(why) }
+
+// room attribution: stable room ids via union-find
+const stageRoom = new Map(); // stageId -> room root
+const connRoom = new Map(); // connIdx -> room root
+const roomParent = new Map(); // roomId -> parent (merges)
+let nextRoomId = 1;
+let roomMerges = 0;
+
+function findR(x) {
+  if (!roomParent.has(x)) roomParent.set(x, x);
+  let r = x;
+  while (roomParent.get(r) !== r) r = roomParent.get(r);
+  let c = x;
+  while (roomParent.get(c) !== c) {
+    const n = roomParent.get(c);
+    roomParent.set(c, r);
+    c = n;
+  }
+  return r;
+}
+
+function unionR(a, b) {
+  const ra = findR(a);
+  const rb = findR(b);
+  if (ra === rb) return ra;
+  roomParent.set(ra, rb);
+  roomMerges++;
+  return rb;
+}
+
+/**
+ * Attribute a stageId to a room.
+ * Invariant: one global stageId = one round = one room. If a stage shows up
+ * on two different attributed rooms, those rooms are the same physical room
+ * → union them. First attribution never guesses: it only claims (conn, stage)
+ * pairs actually observed on the wire.
+ */
+function attribute(connIdx, stageId) {
+  const cR = connRoom.has(connIdx) ? findR(connRoom.get(connIdx)) : null;
+  const sR = stageRoom.has(stageId) ? findR(stageRoom.get(stageId)) : null;
+  if (cR != null && sR != null) {
+    if (cR !== sR) {
+      const root = unionR(cR, sR);
+      connRoom.set(connIdx, root);
+      // stageRoom entries pointing at old roots resolve via findR at read time
+    }
+  } else if (cR != null) {
+    stageRoom.set(stageId, cR);
+  } else if (sR != null) {
+    connRoom.set(connIdx, sR);
+  } else {
+    const nr = nextRoomId++;
+    roomParent.set(nr, nr);
+    connRoom.set(connIdx, nr);
+    stageRoom.set(stageId, nr);
+  }
+}
+
+function roomOf(stageId) {
+  const r = stageRoom.get(stageId);
+  return r == null ? "" : findR(r);
+}
+
+function attributedRoomCount() {
+  const roots = new Set();
+  for (const r of stageRoom.values()) roots.add(findR(r));
+  return roots.size;
+}
 
 function ensure(id) {
   id = Number(id);
@@ -102,6 +191,9 @@ function handleEvent(connIdx, target, args) {
   if (!connStages.has(connIdx)) connStages.set(connIdx, new Set());
   connStages.get(connIdx).add(id);
 
+  // room attribution: this connection observed this round → same room
+  attribute(connIdx, id);
+
   switch (target) {
     case "OnRegistration":
       if (a.bid != null) row.bets_amount = a.bid;
@@ -131,21 +223,23 @@ function handleEvent(connIdx, target, args) {
   }
 }
 
-function completedRows() {
+function completedRows({ liveOnly = false } = {}) {
   return order
     .map((id) => rounds.get(id))
     .filter((r) => r && r.crash_coef != null)
+    .filter((r) => !liveOnly || !r._merged)
     .map((r) => ({
       stageId: r.stageId,
       bets_amount: r.bets_amount,
       players_count: r.players_count,
       total_gain: r.total_gain != null ? r.total_gain : 0,
       crash_coef: r.crash_coef,
+      room_id: r._merged ? (r._room ?? "") : roomOf(r.stageId),
     }))
     .sort((a, b) => a.stageId - b.stageId);
 }
 
-// ---------- merge existing CSV (--merge) ----------
+// ---------- merge existing CSV (--merge / --merge-from) ----------
 async function loadExistingCsv(path) {
   let loaded = 0;
   try {
@@ -164,6 +258,11 @@ async function loadExistingCsv(path) {
       row.players_count = num(parts[2]);
       row.total_gain = num(parts[3]);
       row.crash_coef = num(parts[4]);
+      row._merged = true; // seeded from a previous run, not observed live
+      if (parts.length >= 6 && parts[5] !== "") {
+        const rm = Number(parts[5]);
+        if (Number.isFinite(rm)) row._room = rm;
+      }
       loaded++;
     }
   } catch (e) {
@@ -172,14 +271,30 @@ async function loadExistingCsv(path) {
   return loaded;
 }
 
-// ---------- file writer (debounced) ----------
+// ---------- file writer (debounced, dual output) ----------
 let writeTimer = null;
 let writes = 0;
+const alsoPath = args.also ? resolve(args.also) : null;
+const seedPath = args.mergeFrom
+  ? resolve(args.mergeFrom)
+  : args.merge
+    ? (alsoPath ?? outPath)
+    : null;
+
+async function writeOne(path, liveOnly) {
+  await mkdir(dirname(path), { recursive: true });
+  await writeFile(path, toCSV({ liveOnly }), "utf8");
+}
+
 async function writeNow() {
   try {
-    await mkdir(dirname(outPath), { recursive: true });
-    await writeFile(outPath, toCSV(), "utf8");
+    // primary --out: live rows only when a cumulative --also file exists
+    await writeOne(outPath, alsoPath != null);
     writes++;
+    if (alsoPath && alsoPath !== outPath) {
+      await writeOne(alsoPath, false);
+      writes++;
+    }
   } catch (e) {
     console.error("write error:", e.message);
   }
@@ -192,9 +307,9 @@ function scheduleWrite(delay = 500) {
   }, delay);
 }
 
-function toCSV() {
+function toCSV({ liveOnly = false } = {}) {
   const lines = [COLUMNS.join(",")];
-  for (const r of completedRows()) {
+  for (const r of completedRows({ liveOnly })) {
     lines.push(COLUMNS.map((c) => (r[c] == null ? "" : String(r[c]))).join(","));
   }
   return lines.join("\n") + "\n";
@@ -309,12 +424,12 @@ console.log("Multi-room Crash collector (rotation mode)");
 console.log(`  connections:  ${args.conns}`);
 console.log(`  duration:     ${args.minutes} min`);
 console.log(`  rotate every: ${args.rotateEvery}s`);
-console.log(`  output:       ${outPath}`);
-console.log(`  merge:        ${args.merge}`);
+console.log(`  output:       ${outPath}${alsoPath && alsoPath !== outPath ? `\n  cumulative:   ${alsoPath}` : ""}`);
+console.log(`  seed from:    ${seedPath || "(none)"}`);
 console.log("");
 
-if (args.merge) {
-  const loaded = await loadExistingCsv(outPath);
+if (seedPath) {
+  const loaded = await loadExistingCsv(seedPath);
   console.log(`  merged existing rows: ${loaded}`);
 }
 
@@ -363,14 +478,12 @@ const STAGGER_MS = Math.min(1500, Math.max(40, Math.floor(35000 / args.conns)));
 console.log(`opening ${args.conns} connections (stagger ${STAGGER_MS}ms)...`);
 
 const statTimer = setInterval(() => {
-  const done = completedRows().length;
+  const done = completedRows({ liveOnly: true }).length;
   const left = Math.max(0, Math.ceil((deadline - Date.now()) / 1000));
-  // unique rooms = number of overlap-groups among live conns
-  const groups = findDuplicates();
   const liveConns = connCtl.size;
   console.log(
     `[${new Date().toISOString().slice(11, 19)}] rounds=${rounds.size} completed=${done} ` +
-    `rooms=${groups.length} liveConns=${liveConns} rotations=${rotations} writes=${writes} t-${left}s`,
+    `rooms=${attributedRoomCount()} liveConns=${liveConns} rotations=${rotations} writes=${writes} t-${left}s`,
   );
   scheduleWrite(0);
 }, 5000);
@@ -417,18 +530,19 @@ clearInterval(rotateTimer);
 if (writeTimer) clearTimeout(writeTimer);
 await writeNow();
 
-const groups = findDuplicates();
 const done = completedRows();
+const liveRows = completedRows({ liveOnly: true });
 
 console.log("\n===== DONE =====");
 console.log(`slot attempts:  ${totalAttempts}`);
 console.log(`rotations:      ${rotations}`);
 console.log(`close reasons:  ${[...closeReasons.entries()].map(([k, v]) => `${k}=${v}`).join(" ")}`);
-console.log(`final rooms:    ${groups.length} (from ${connCtl.size + [...closeReasons.values()].reduce((a, b) => a + b, 0)} conn events)`);
+console.log(`rooms (attributed): ${attributedRoomCount()} (merges: ${roomMerges}, ids issued: ${nextRoomId - 1})`);
 console.log(`rounds seen:    ${rounds.size}`);
-console.log(`completed:      ${done.length}`);
+console.log(`completed:      ${done.length} (this run: ${liveRows.length})`);
 console.log(`file writes:    ${writes}`);
 console.log(`output:         ${outPath}`);
+if (alsoPath && alsoPath !== outPath) console.log(`cumulative:     ${alsoPath}`);
 
 if (done.length) {
   const sorted = done.map((r) => r.stageId).sort((a, b) => a - b);
