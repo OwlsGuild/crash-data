@@ -1,0 +1,17 @@
+# local browser profile & drivers (large, machine-specific)
+_profile/
+_drivers/
+
+# accidental literal path dir
+%USERPROFILE%/
+
+# python
+__pycache__/
+*.pyc
+
+# data outputs
+*.csv
+data/
+
+# scratch
+scratch-*/

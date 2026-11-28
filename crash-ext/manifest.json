@@ -1,0 +1,21 @@
+{
+  "manifest_version": 3,
+  "name": "Crash Round Collector",
+  "version": "1.0.0",
+  "description": "Collects live 1xBet Crash round data from WebSocket and exports CSV",
+  "permissions": ["scripting", "tabs"],
+  "host_permissions": ["https://ir.1xbet.com/*"],
+  "content_scripts": [
+    {
+      "matches": ["https://ir.1xbet.com/*"],
+      "js": ["content.js"],
+      "run_at": "document_start",
+      "all_frames": true,
+      "world": "MAIN"
+    }
+  ],
+  "action": {
+    "default_title": "Crash Collector",
+    "default_popup": "popup.html"
+  }
+}

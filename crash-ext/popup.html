@@ -1,0 +1,29 @@
+<!doctype html>
+<html>
+<head>
+  <meta charset="utf-8" />
+  <style>
+    body {
+      font: 13px/1.45 system-ui, sans-serif;
+      margin: 0; padding: 12px 14px;
+      background: #0f121c; color: #e8e8e8; width: 260px;
+    }
+    h1 { font-size: 13px; margin: 0 0 8px; color: #7aa2ff; }
+    .muted { color: #8892b0; }
+    button {
+      width: 100%; margin-top: 8px; padding: 7px 10px;
+      border-radius: 6px; border: 1px solid #3d4a75;
+      background: #1c2440; color: #dce4ff; cursor: pointer;
+    }
+    button:hover { background: #273156; }
+    #status { margin-top: 6px; white-space: pre-wrap; font-size: 12px; }
+  </style>
+</head>
+<body>
+  <h1>Crash Round Collector</h1>
+  <div class="muted">Open <b>ir.1xbet.com/fa/games/crash</b> — panel appears bottom-right.</div>
+  <div id="status"></div>
+  <button id="export">Download CSV from active tab</button>
+  <script src="popup.js"></script>
+</body>
+</html>
