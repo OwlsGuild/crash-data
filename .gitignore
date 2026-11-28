@@ -9,9 +9,6 @@ _drivers/
 __pycache__/
 *.pyc
 
-# data outputs
-*.csv
-data/
-
 # scratch
 scratch-*/
+
