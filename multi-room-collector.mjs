@@ -1,22 +1,21 @@
 #!/usr/bin/env node
 /**
- * Multi-room 1xBet Crash collector → CSV
+ * Multi-room 1xBet Crash collector → CSV (with room rotation)
  *
- * Opens N parallel SignalR WebSocket connections. Each connection is
- * assigned to a different room/stream by the server. All stageIds from
- * all rooms are merged into one CSV.
+ * Strategy (coupon-collector with duplicate recycling):
+ *  1. Open N parallel SignalR connections (server assigns random rooms)
+ *  2. Detect duplicates: two connections on the SAME room see overlapping
+ *     stageIds; connections on different rooms see disjoint stageIds
+ *     (stageId is a platform-wide unique counter)
+ *  3. Close one connection from each duplicate group → it reconnects
+ *     → lands on a (probably new) room
+ *  4. Repeat until no duplicates remain → we hold max unique rooms
  *
  * Usage:
- *   node multi-room-collector.mjs                     # 50 conns, 10 min, crash_all.csv
- *   node multi-room-collector.mjs --conns 40 --minutes 5 --out data.csv
- *   node multi-room-collector.mjs --conns 60 --minutes 30 --out D:/data/crash.csv
- *
- * CSV columns: stageId, bets_amount, players_count, total_gain, crash_coef
- * - Only completed rounds (crash_coef known) are written
- * - File is rewritten after every completed round
- * - New timestamped file each run (if --stamp)
+ *   node multi-room-collector.mjs --conns 140 --minutes 10 --out crash_all.csv --merge
+ *   node multi-room-collector.mjs --conns 140 --minutes 10 --out crash_all.csv --stamp
  */
-import { writeFile, mkdir } from "node:fs/promises";
+import { writeFile, mkdir, readFile } from "node:fs/promises";
 import { dirname, resolve } from "node:path";
 
 const SEP = "\x1e";
@@ -28,16 +27,29 @@ const COLUMNS = ["stageId", "bets_amount", "players_count", "total_gain", "crash
 
 // ---------- args ----------
 function parseArgs(argv) {
-  const out = { conns: 50, minutes: 10, out: "crash_all.csv", stamp: false, verbose: false };
+  const out = {
+    conns: 140,
+    minutes: 10,
+    out: "crash_all.csv",
+    stamp: false,
+    verbose: false,
+    merge: false,
+    rotateEvery: 25, // seconds between duplicate-recycling passes
+  };
   for (let i = 0; i < argv.length; i++) {
     const a = argv[i];
     if (a === "--conns") out.conns = Number(argv[++i]) || out.conns;
     else if (a === "--minutes") out.minutes = Number(argv[++i]) || out.minutes;
     else if (a === "--out") out.out = argv[++i];
     else if (a === "--stamp") out.stamp = true;
+    else if (a === "--merge") out.merge = true;
+    else if (a === "--rotate-every") out.rotateEvery = Number(argv[++i]) || out.rotateEvery;
     else if (a === "--verbose" || a === "-v") out.verbose = true;
     else if (a === "--help" || a === "-h") {
-      console.log("Usage: node multi-room-collector.mjs [--conns N] [--minutes M] [--out file.csv] [--stamp] [--verbose]");
+      console.log(
+        "Usage: node multi-room-collector.mjs [--conns N] [--minutes M] [--out file.csv]\n" +
+        "       [--stamp] [--merge] [--rotate-every SEC] [--verbose]",
+      );
       process.exit(0);
     }
   }
@@ -58,7 +70,8 @@ if (args.stamp) {
 // ---------- round store ----------
 const rounds = new Map(); // stageId -> row
 const order = [];
-const streamIds = new Map(); // connIndex -> stream signature (first stage seen)
+const connStages = new Map(); // connIdx -> Set(stageId)  — for duplicate detection
+const connCtl = new Map(); // connIdx -> { close(why) }
 
 function ensure(id) {
   id = Number(id);
@@ -71,7 +84,6 @@ function ensure(id) {
       total_gain: null,
       crash_coef: null,
       _events: 0,
-      _seen: new Set(), // which conns saw it
     });
     order.push(id);
   }
@@ -85,17 +97,17 @@ function handleEvent(connIdx, target, args) {
   const row = ensure(id);
   if (!row) return;
   row._events++;
-  row._seen.add(connIdx);
 
-  // track stream identity
-  if (!streamIds.has(connIdx)) streamIds.set(connIdx, id);
+  // per-conn stage set (for duplicate/room detection)
+  if (!connStages.has(connIdx)) connStages.set(connIdx, new Set());
+  connStages.get(connIdx).add(id);
 
   switch (target) {
     case "OnRegistration":
       if (a.bid != null) row.bets_amount = a.bid;
       if (a.n != null) row.players_count = a.n;
       if (a.won != null) row.total_gain = a.won;
-      if (a.p != null) row.crash_coef = a.p; // ended round on connect
+      if (a.p != null) row.crash_coef = a.p;
       break;
     case "OnBetting":
       if (a.bid != null) row.bets_amount = a.bid;
@@ -130,15 +142,34 @@ function completedRows() {
       total_gain: r.total_gain != null ? r.total_gain : 0,
       crash_coef: r.crash_coef,
     }))
-    .sort((a, b) => a.stageId - b.stageId); // ascending by stageId
+    .sort((a, b) => a.stageId - b.stageId);
 }
 
-function toCSV() {
-  const lines = [COLUMNS.join(",")];
-  for (const r of completedRows()) {
-    lines.push(COLUMNS.map((c) => (r[c] == null ? "" : String(r[c]))).join(","));
+// ---------- merge existing CSV (--merge) ----------
+async function loadExistingCsv(path) {
+  let loaded = 0;
+  try {
+    const text = await readFile(path, "utf8");
+    const lines = text.split(/\r?\n/).filter((l) => l.trim());
+    for (const line of lines.slice(1)) {
+      const parts = line.split(",");
+      if (parts.length < 5) continue;
+      const id = Number(parts[0]);
+      if (!Number.isFinite(id)) continue;
+      const row = ensure(id);
+      if (!row) continue;
+      if (row.crash_coef != null) continue;
+      const num = (s) => (s === "" || s == null ? null : Number(s));
+      row.bets_amount = num(parts[1]);
+      row.players_count = num(parts[2]);
+      row.total_gain = num(parts[3]);
+      row.crash_coef = num(parts[4]);
+      loaded++;
+    }
+  } catch (e) {
+    if (e.code !== "ENOENT") console.error("merge read error:", e.message);
   }
-  return lines.join("\n") + "\n";
+  return loaded;
 }
 
 // ---------- file writer (debounced) ----------
@@ -161,30 +192,42 @@ function scheduleWrite(delay = 500) {
   }, delay);
 }
 
-// ---------- one connection ----------
-function connect(idx) {
+function toCSV() {
+  const lines = [COLUMNS.join(",")];
+  for (const r of completedRows()) {
+    lines.push(COLUMNS.map((c) => (r[c] == null ? "" : String(r[c]))).join(","));
+  }
+  return lines.join("\n") + "\n";
+}
+
+// ---------- one connection (with close control) ----------
+function connect(connIdx, deadline) {
   return new Promise((resolveConn) => {
     let ws;
     try {
       ws = new WebSocket(HUB);
     } catch (e) {
-      console.error(`conn-${idx} create error:`, e.message);
-      resolveConn({ idx, ok: false, error: e.message });
+      resolveConn({ connIdx, ok: false, error: e.message });
       return;
     }
     let buf = "";
     let handshakeDone = false;
     let closed = false;
     let events = 0;
+    const startedAt = Date.now();
 
     const finish = (why) => {
       if (closed) return;
       closed = true;
+      connCtl.delete(connIdx);
       try { ws.close(); } catch {}
-      resolveConn({ idx, ok: handshakeDone, why, events });
+      resolveConn({ connIdx, ok: handshakeDone, why, events, lived: Date.now() - startedAt });
     };
 
-    const timer = setTimeout(() => finish("timeout"), args.minutes * 60_000 + 5000);
+    connCtl.set(connIdx, { close: (why = "rotate") => finish(why) });
+
+    // hard stop at deadline + grace
+    const timer = setTimeout(() => finish("timeout"), deadline - Date.now() + 5000);
 
     ws.addEventListener("open", () => {
       ws.send(JSON.stringify({ protocol: "json", version: 1 }) + SEP);
@@ -192,15 +235,14 @@ function connect(idx) {
 
     ws.addEventListener("message", (ev) => {
       buf += ev.data;
-      let idx2;
-      while ((idx2 = buf.indexOf(SEP)) !== -1) {
-        const raw = buf.slice(0, idx2);
-        buf = buf.slice(idx2 + 1);
+      let i;
+      while ((i = buf.indexOf(SEP)) !== -1) {
+        const raw = buf.slice(0, i);
+        buf = buf.slice(i + 1);
         if (!raw.trim()) continue;
         let msg = null;
         try { msg = JSON.parse(raw); } catch { continue; }
 
-        // handshake ack
         if (msg && typeof msg === "object" && Object.keys(msg).length === 0 && !handshakeDone) {
           handshakeDone = true;
           ws.send(JSON.stringify({ type: 1, target: "Guest", arguments: [{ activity: 30, currency: 31 }] }) + SEP);
@@ -209,10 +251,10 @@ function connect(idx) {
         if (msg.type === 7) { clearTimeout(timer); finish("server-close"); return; }
         if (msg.type === 1 && msg.target) {
           events++;
-          handleEvent(idx, msg.target, msg.arguments);
+          handleEvent(connIdx, msg.target, msg.arguments);
           if (args.verbose && msg.target === "OnCrash") {
             const a0 = Array.isArray(msg.arguments) ? msg.arguments[0] : {};
-            console.log(`  [conn-${idx}] crash l=${a0.l} f=${a0.f}`);
+            console.log(`  [conn-${connIdx}] crash l=${a0.l} f=${a0.f}`);
           }
         }
       }
@@ -223,42 +265,144 @@ function connect(idx) {
   });
 }
 
+// ---------- duplicate detection & rotation ----------
+// Two connections are on the SAME room iff their stageId sets overlap.
+// (stageIds are globally unique — different rooms never share one.)
+function findDuplicates() {
+  // union-find over connIdx using set overlap
+  const ids = [...connStages.keys()].filter((k) => (connStages.get(k)?.size || 0) > 0);
+  const parent = new Map(ids.map((id) => [id, id]));
+  const find = (x) => {
+    while (parent.get(x) !== x) {
+      parent.set(x, parent.get(parent.get(x)));
+      x = parent.get(x);
+    }
+    return x;
+  };
+  const union = (a, b) => {
+    const ra = find(a), rb = find(b);
+    if (ra !== rb) parent.set(ra, rb);
+  };
+  // index stageId → conn list for fast overlap check
+  const stageToConns = new Map();
+  for (const cid of ids) {
+    for (const s of connStages.get(cid)) {
+      if (!stageToConns.has(s)) stageToConns.set(s, []);
+      stageToConns.get(s).push(cid);
+    }
+  }
+  for (const conns of stageToConns.values()) {
+    for (let i = 1; i < conns.length; i++) union(conns[0], conns[i]);
+  }
+  // group
+  const groups = new Map();
+  for (const cid of ids) {
+    const root = find(cid);
+    if (!groups.has(root)) groups.set(root, []);
+    groups.get(root).push(cid);
+  }
+  return [...groups.values()];
+}
+
 // ---------- main ----------
-console.log("Multi-room Crash collector");
-console.log(`  connections: ${args.conns}`);
-console.log(`  duration:    ${args.minutes} min`);
-console.log(`  output:      ${outPath}`);
-console.log(`  hub:         ${HUB.slice(0, 100)}…`);
+console.log("Multi-room Crash collector (rotation mode)");
+console.log(`  connections:  ${args.conns}`);
+console.log(`  duration:     ${args.minutes} min`);
+console.log(`  rotate every: ${args.rotateEvery}s`);
+console.log(`  output:       ${outPath}`);
+console.log(`  merge:        ${args.merge}`);
 console.log("");
 
+if (args.merge) {
+  const loaded = await loadExistingCsv(outPath);
+  console.log(`  merged existing rows: ${loaded}`);
+}
+
 const deadline = Date.now() + args.minutes * 60_000;
+
+const closeReasons = new Map();
+let totalAttempts = 0;
+let rotations = 0;
+function bumpReason(why) {
+  closeReasons.set(why, (closeReasons.get(why) || 0) + 1);
+}
+
+async function runSlot(slot) {
+  let attempt = 0;
+  while (Date.now() < deadline) {
+    attempt++;
+    totalAttempts++;
+    const connIdx = slot * 10000 + attempt;
+    const r = await connect(connIdx, deadline);
+    bumpReason(r.why || r.error || "unknown");
+    // clear stage set of closed conn so groups don't grow stale
+    connStages.delete(connIdx);
+    if (Date.now() >= deadline) break;
+    await new Promise((res) => setTimeout(res, 300 + Math.random() * 900));
+  }
+}
+
+// staggered starts
+const STAGGER_MS = Math.min(1500, Math.max(40, Math.floor(35000 / args.conns)));
+console.log(`opening ${args.conns} connections (stagger ${STAGGER_MS}ms)...`);
+
 const statTimer = setInterval(() => {
   const done = completedRows().length;
   const left = Math.max(0, Math.ceil((deadline - Date.now()) / 1000));
-  const uniqueStreams = new Set(streamIds.values()).size;
+  // unique rooms = number of overlap-groups among live conns
+  const groups = findDuplicates();
+  const liveConns = connCtl.size;
   console.log(
     `[${new Date().toISOString().slice(11, 19)}] rounds=${rounds.size} completed=${done} ` +
-    `streams=${uniqueStreams}/${streamIds.size} writes=${writes} t-${left}s`,
+    `rooms=${groups.length} liveConns=${liveConns} rotations=${rotations} writes=${writes} t-${left}s`,
   );
   scheduleWrite(0);
 }, 5000);
 
-console.log(`opening ${args.conns} connections…`);
-const results = await Promise.all(
-  Array.from({ length: args.conns }, (_, i) => connect(i)),
+// rotation pass: close duplicates so they reconnect to new rooms
+const rotateTimer = setInterval(() => {
+  if (Date.now() >= deadline) return;
+  const groups = findDuplicates();
+  let closed = 0;
+  for (const group of groups) {
+    if (group.length < 2) continue;
+    // keep the connection with the most stages (most established), close rest
+    group.sort((a, b) => (connStages.get(b)?.size || 0) - (connStages.get(a)?.size || 0));
+    for (let i = 1; i < group.length; i++) {
+      const ctl = connCtl.get(group[i]);
+      if (ctl) {
+        ctl.close("rotate");
+        closed++;
+      }
+    }
+  }
+  if (closed > 0) {
+    rotations++;
+    console.log(`  [rotate] closed ${closed} duplicate connections (groups=${groups.length})`);
+  }
+}, args.rotateEvery * 1000);
+
+const slotResults = await Promise.all(
+  Array.from({ length: args.conns }, async (_, slot) => {
+    await new Promise((res) => setTimeout(res, slot * STAGGER_MS));
+    if (Date.now() >= deadline) return;
+    await runSlot(slot);
+  }),
 );
 
 clearInterval(statTimer);
+clearInterval(rotateTimer);
 if (writeTimer) clearTimeout(writeTimer);
 await writeNow();
 
-const ok = results.filter((r) => r.ok).length;
-const uniqueStreams = new Set(streamIds.values()).size;
+const groups = findDuplicates();
 const done = completedRows();
 
 console.log("\n===== DONE =====");
-console.log(`connections ok: ${ok}/${args.conns}`);
-console.log(`unique streams: ${uniqueStreams}`);
+console.log(`slot attempts:  ${totalAttempts}`);
+console.log(`rotations:      ${rotations}`);
+console.log(`close reasons:  ${[...closeReasons.entries()].map(([k, v]) => `${k}=${v}`).join(" ")}`);
+console.log(`final rooms:    ${groups.length} (from ${connCtl.size + [...closeReasons.values()].reduce((a, b) => a + b, 0)} conn events)`);
 console.log(`rounds seen:    ${rounds.size}`);
 console.log(`completed:      ${done.length}`);
 console.log(`file writes:    ${writes}`);
@@ -273,6 +417,8 @@ if (done.length) {
     console.log(`stageId gaps:   min=${gaps[0]} median=${gaps[Math.floor(gaps.length / 2)]} max=${gaps[gaps.length - 1]}`);
     const ones = gaps.filter((g) => g === 1).length;
     console.log(`consecutive (gap=1): ${ones}/${gaps.length}`);
+    const span = sorted[sorted.length - 1] - sorted[0] + 1;
+    console.log(`coverage:       ${sorted.length}/${span} = ${((sorted.length / span) * 100).toFixed(1)}% of span`);
   }
 }
 
