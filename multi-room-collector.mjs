@@ -220,10 +220,6 @@ function ensure(id) {
       _runId: null,      // seeded run_id (from --merge-from)
       _rich: false,      // full uncapped samples for first N rounds
     };
-    if (richBudget > 0) {
-      row._rich = true;
-      richBudget--;
-    }
     rounds.set(id, row);
     order.push(id);
   }
@@ -232,6 +228,10 @@ function ensure(id) {
 
 function pushSample(row, s) {
   if (!row._samples) row._samples = [];
+  if (!row._rich && richBudget > 0) {
+    row._rich = true;
+    richBudget--;
+  }
   const cap = row._rich ? 60 : 20;
   if (row._samples.length < cap) row._samples.push(s);
 }
@@ -322,12 +322,26 @@ function handleEvent(connIdx, target, args) {
       if (a.n != null) row.players_count = a.n;
       if (a.won != null) row.total_gain = a.won;
       if (a.p != null) row.crash_coef = a.p;
-      // server round-start timestamp (used in client: Date.now() - e.t)
-      if (a.t != null && row._startTs == null) row._startTs = a.t;
+      // a.t = ms ELAPSED since flight start (client computes Date.now() - e.t);
+      // convert to epoch. Guard: sane elapsed 0 < t < 1h. OnStart.ts overrides.
+      if (a.t != null && a.t > 0 && a.t < 3600000 && row._startTs == null) {
+        row._startTs = Date.now() - a.t;
+      }
       // speed parameter for the growth formula (gainCoef = kx * 1000)
       if (a.kx != null) {
         row._kx = a.kx;
         runKx = a.kx;
+      }
+      // fs[] = last 10 finished rounds of THIS room [{l, f}] — harvest as
+      // history rows (same connection → same room attribution)
+      if (Array.isArray(a.fs)) {
+        for (const h of a.fs) {
+          if (!h || h.l == null || h.f == null) continue;
+          const hr = ensure(h.l);
+          if (!hr) continue;
+          if (hr.crash_coef == null) hr.crash_coef = h.f;
+          attribute(connIdx, h.l);
+        }
       }
       pushSample(row, {
         t: Date.now(), ph: "snap",
