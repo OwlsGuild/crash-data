@@ -220,9 +220,13 @@ function exportSamples(row) {
     const fly = ss.filter((s) => s.ph === "fly" || s.ph === "crash");
     const snap = ss.filter((s) => s.ph === "snap");
     const chosen = [];
-    if (bet.length) chosen.push(bet[0], bet[bet.length - 1]);
-    if (snap.length) chosen.push(snap[0]);
-    if (fly.length) chosen.push(fly[0], fly[fly.length - 1]);
+    if (bet.length) {
+      chosen.push(bet[0]); // window open
+      if (bet.length >= 3) chosen.push(bet[Math.floor(bet.length / 2)]); // mid-window
+      chosen.push(bet[bet.length - 1]); // close (≈ final n)
+    }
+    if (snap.length) chosen.push(snap[0]); // join snapshot
+    if (fly.length) chosen.push(fly[0], fly[fly.length - 1]); // climb start/end
     pick = [...new Set(chosen)].sort((a, b) => a.t - b.t);
   }
   const t0 = row._startTs != null ? row._startTs : pick[0].t;
