@@ -10,7 +10,7 @@ on:
       minutes:
         description: "Collection duration (minutes)"
         required: false
-        default: "300"
+        default: "301"
       conns:
         description: "Parallel WebSocket connections"
         required: false
