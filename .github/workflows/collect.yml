@@ -51,7 +51,8 @@ jobs:
             --minutes "${MINUTES}" \
             --out "${OUT}" \
             --merge-from data/crash_all.csv \
-            --also data/crash_all.csv
+            --also data/crash_all.csv \
+            --raw-log data/events_sample.jsonl
 
       - name: Commit results
         run: |

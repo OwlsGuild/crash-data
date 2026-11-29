@@ -39,7 +39,18 @@ const QUERY =
   "ref=36&gr=666&whence=55&fcountry=85&appGuid=games-web-host-b2c-web-v3&lng=fa&v=1.5";
 const HUB = `wss://ir.1xbet.com/games-frame/sockets/crash?${QUERY}`;
 
-const COLUMNS = ["stageId", "bets_amount", "players_count", "total_gain", "crash_coef", "room_id"];
+const COLUMNS = [
+  "stageId",
+  "bets_amount",
+  "players_count",
+  "total_gain",
+  "crash_coef",
+  "room_id",
+  "start_ts",     // epoch ms: OnStart.ts (flight start), else registration t
+  "crash_ts",     // epoch ms: OnCrash.ts
+  "duration_ms",  // crash_ts - start_ts (growth time)
+  "n_samples",    // JSON: up to 6 timestamped live samples per round
+];
 
 // ---------- args ----------
 function parseArgs(argv) {
@@ -52,6 +63,7 @@ function parseArgs(argv) {
     merge: false,
     mergeFrom: null,
     also: null,
+    rawLog: null,
     rotateEvery: 25, // seconds between duplicate-recycling passes
   };
   for (let i = 0; i < argv.length; i++) {
@@ -63,13 +75,14 @@ function parseArgs(argv) {
     else if (a === "--merge") out.merge = true;
     else if (a === "--merge-from") out.mergeFrom = argv[++i];
     else if (a === "--also") out.also = argv[++i];
+    else if (a === "--raw-log") out.rawLog = argv[++i];
     else if (a === "--rotate-every") out.rotateEvery = Number(argv[++i]) || out.rotateEvery;
     else if (a === "--verbose" || a === "-v") out.verbose = true;
     else if (a === "--help" || a === "-h") {
       console.log(
         "Usage: node multi-room-collector.mjs [--conns N] [--minutes M] [--out file.csv]\n" +
         "       [--stamp] [--merge] [--merge-from path] [--also path]\n" +
-        "       [--rotate-every SEC] [--verbose]",
+        "       [--raw-log events.jsonl] [--rotate-every SEC] [--verbose]",
       );
       process.exit(0);
     }
@@ -173,10 +186,77 @@ function ensure(id) {
       total_gain: null,
       crash_coef: null,
       _events: 0,
+      _startTs: null,   // epoch ms — flight start (OnStart.ts, fallback reg.t)
+      _betOpenTs: null, // epoch ms — betting window open (OnBetting.ts)
+      _crashTs: null,   // epoch ms — crash moment (OnCrash.ts)
+      _samples: [],     // live [{t, ph, n, bid, won, f?, ts?}] receipt-time ms
+      _nsRaw: null,     // seeded n_samples JSON string (from --merge-from)
     });
     order.push(id);
   }
   return rounds.get(id);
+}
+
+function pushSample(row, s) {
+  if (!row._samples) row._samples = [];
+  if (row._samples.length < 20) row._samples.push(s);
+}
+
+/**
+ * Export up to 6 timestamped live samples per round:
+ * first+last betting sample, join snapshot, first+last flight sample.
+ * t = client receipt time (epoch ms); rel = ms after start_ts.
+ * This answers "was the bettor count already visible mid-round":
+ * ph "bet" samples carry live n/bid during the betting window,
+ * ph "fly" samples carry live n/won while the multiplier climbs.
+ */
+function exportSamples(row) {
+  if (row._nsRaw) return row._nsRaw; // seeded row — pass through
+  const ss = row._samples || [];
+  if (!ss.length) return "";
+  let pick = ss;
+  if (ss.length > 6) {
+    const bet = ss.filter((s) => s.ph === "bet");
+    const fly = ss.filter((s) => s.ph === "fly" || s.ph === "crash");
+    const snap = ss.filter((s) => s.ph === "snap");
+    const chosen = [];
+    if (bet.length) chosen.push(bet[0], bet[bet.length - 1]);
+    if (snap.length) chosen.push(snap[0]);
+    if (fly.length) chosen.push(fly[0], fly[fly.length - 1]);
+    pick = [...new Set(chosen)].sort((a, b) => a.t - b.t);
+  }
+  const t0 = row._startTs != null ? row._startTs : pick[0].t;
+  const slim = pick.map((s) => ({
+    rel: s.t - t0,
+    t: s.t,
+    ph: s.ph,
+    ...(s.n != null ? { n: s.n } : {}),
+    ...(s.bid != null ? { bid: s.bid } : {}),
+    ...(s.won != null ? { won: s.won } : {}),
+    ...(s.f != null ? { f: s.f } : {}),
+    ...(s.ts != null ? { ts: s.ts } : {}),
+  }));
+  return JSON.stringify(slim);
+}
+
+// ---------- raw event log (--raw-log): full payloads for crypto audit ----------
+const rawBuf = [];
+const rawSeen = new Map();
+function pushRaw(target, payload) {
+  const c = rawSeen.get(target) || 0;
+  if (c >= 5) return; // first 5 full payloads per target
+  rawSeen.set(target, c + 1);
+  rawBuf.push({ wall_ms: Date.now(), target, payload });
+}
+async function flushRaw() {
+  if (!args.rawLog || !rawBuf.length) return;
+  try {
+    const p = resolve(args.rawLog);
+    await mkdir(dirname(p), { recursive: true });
+    await writeFile(p, rawBuf.map((x) => JSON.stringify(x)).join("\n") + "\n", "utf8");
+  } catch (e) {
+    console.error("raw-log write:", e.message);
+  }
 }
 
 function handleEvent(connIdx, target, args) {
@@ -200,22 +280,57 @@ function handleEvent(connIdx, target, args) {
       if (a.n != null) row.players_count = a.n;
       if (a.won != null) row.total_gain = a.won;
       if (a.p != null) row.crash_coef = a.p;
+      // server round-start timestamp (used in client: Date.now() - e.t)
+      if (a.t != null && row._startTs == null) row._startTs = a.t;
+      pushSample(row, {
+        t: Date.now(), ph: "snap",
+        n: a.n ?? null, bid: a.bid ?? null, won: a.won ?? null,
+      });
+      break;
+    case "OnStage":
       break;
     case "OnBetting":
       if (a.bid != null) row.bets_amount = a.bid;
       if (a.n != null) row.players_count = a.n;
       if (a.won != null) row.total_gain = a.won;
+      if (a.ts != null && row._betOpenTs == null) row._betOpenTs = a.ts;
+      pushSample(row, {
+        t: Date.now(), ph: "bet",
+        n: a.n ?? null, bid: a.bid ?? null, won: a.won ?? null,
+        ts: a.ts ?? null,
+      });
+      break;
+    case "OnStart":
+      if (a.ts != null) row._startTs = a.ts;
+      pushSample(row, {
+        t: Date.now(), ph: "open",
+        f: a.f ?? null, ts: a.ts ?? null,
+      });
       break;
     case "OnBets":
       if (a.bid != null) row.bets_amount = a.bid;
       if (a.n != null) row.players_count = a.n;
+      pushSample(row, {
+        t: Date.now(), ph: "bet",
+        n: a.n ?? null, bid: a.bid ?? null,
+      });
       break;
     case "OnCashouts":
       if (a.won != null) row.total_gain = a.won;
       if (a.n != null) row.players_count = a.n;
+      // live while the multiplier climbs: n (bettors), won (gross paid so far)
+      pushSample(row, {
+        t: Date.now(), ph: "fly",
+        n: a.n ?? null, won: a.won ?? null,
+      });
       break;
     case "OnCrash":
       if (a.f != null) row.crash_coef = a.f;
+      if (a.ts != null) row._crashTs = a.ts;
+      pushSample(row, {
+        t: Date.now(), ph: "crash",
+        f: a.f ?? null, ts: a.ts ?? null,
+      });
       break;
     case "OnResult":
       if (a.f != null) row.crash_coef = a.f;
@@ -235,18 +350,47 @@ function completedRows({ liveOnly = false } = {}) {
       total_gain: r.total_gain != null ? r.total_gain : 0,
       crash_coef: r.crash_coef,
       room_id: r._merged ? (r._room ?? "") : roomOf(r.stageId),
+      start_ts: r._startTs != null ? r._startTs : "",
+      crash_ts: r._crashTs != null ? r._crashTs : "",
+      duration_ms:
+        r._startTs != null && r._crashTs != null &&
+        r._crashTs > r._startTs && r._crashTs - r._startTs <= 3600000
+          ? r._crashTs - r._startTs
+          : "", // guard: rounds last minutes; rejects unit mismatches/garbage
+      n_samples: exportSamples(r),
     }))
     .sort((a, b) => a.stageId - b.stageId);
 }
 
 // ---------- merge existing CSV (--merge / --merge-from) ----------
+function splitCsvLine(line) {
+  const out = [];
+  let cur = "";
+  let q = false;
+  for (let i = 0; i < line.length; i++) {
+    const ch = line[i];
+    if (q) {
+      if (ch === '"') {
+        if (line[i + 1] === '"') { cur += '"'; i++; } else q = false;
+      } else cur += ch;
+    } else if (ch === '"') {
+      q = true;
+    } else if (ch === ",") {
+      out.push(cur);
+      cur = "";
+    } else cur += ch;
+  }
+  out.push(cur);
+  return out;
+}
+
 async function loadExistingCsv(path) {
   let loaded = 0;
   try {
     const text = await readFile(path, "utf8");
     const lines = text.split(/\r?\n/).filter((l) => l.trim());
     for (const line of lines.slice(1)) {
-      const parts = line.split(",");
+      const parts = splitCsvLine(line);
       if (parts.length < 5) continue;
       const id = Number(parts[0]);
       if (!Number.isFinite(id)) continue;
@@ -263,6 +407,10 @@ async function loadExistingCsv(path) {
         const rm = Number(parts[5]);
         if (Number.isFinite(rm)) row._room = rm;
       }
+      if (parts.length >= 7 && parts[6] !== "") row._startTs = num(parts[6]);
+      if (parts.length >= 8 && parts[7] !== "") row._crashTs = num(parts[7]);
+      // duration is recomputed from ts; n_samples (index 9) passes through
+      if (parts.length >= 10 && parts[9] !== "") row._nsRaw = parts[9];
       loaded++;
     }
   } catch (e) {
@@ -308,9 +456,13 @@ function scheduleWrite(delay = 500) {
 }
 
 function toCSV({ liveOnly = false } = {}) {
+  const esc = (v) => {
+    const s = v == null ? "" : String(v);
+    return /[",\n\r]/.test(s) ? '"' + s.replace(/"/g, '""') + '"' : s;
+  };
   const lines = [COLUMNS.join(",")];
   for (const r of completedRows({ liveOnly })) {
-    lines.push(COLUMNS.map((c) => (r[c] == null ? "" : String(r[c]))).join(","));
+    lines.push(COLUMNS.map((c) => esc(r[c])).join(","));
   }
   return lines.join("\n") + "\n";
 }
@@ -365,12 +517,19 @@ function connect(connIdx, deadline) {
         }
         if (msg.type === 7) { clearTimeout(timer); finish("server-close"); return; }
         if (msg.type === 1 && msg.target) {
+          if (args.rawLog) pushRaw(msg.target, msg.arguments);
           events++;
           handleEvent(connIdx, msg.target, msg.arguments);
           if (args.verbose && msg.target === "OnCrash") {
             const a0 = Array.isArray(msg.arguments) ? msg.arguments[0] : {};
             console.log(`  [conn-${connIdx}] crash l=${a0.l} f=${a0.f}`);
           }
+        } else if (msg.type === 3 && args.rawLog) {
+          // invoke completions (Guest ack etc.) — may carry extra fields
+          pushRaw(`completion:${msg.target ?? "?"}`, {
+            error: msg.error ?? null,
+            result: msg.result ?? null,
+          });
         }
       }
     });
@@ -426,6 +585,7 @@ console.log(`  duration:     ${args.minutes} min`);
 console.log(`  rotate every: ${args.rotateEvery}s`);
 console.log(`  output:       ${outPath}${alsoPath && alsoPath !== outPath ? `\n  cumulative:   ${alsoPath}` : ""}`);
 console.log(`  seed from:    ${seedPath || "(none)"}`);
+console.log(`  raw log:      ${args.rawLog || "(off)"}`);
 console.log("");
 
 if (seedPath) {
@@ -486,6 +646,7 @@ const statTimer = setInterval(() => {
     `rooms=${attributedRoomCount()} liveConns=${liveConns} rotations=${rotations} writes=${writes} t-${left}s`,
   );
   scheduleWrite(0);
+  void flushRaw();
 }, 5000);
 
 // rotation pass: close a FEW duplicates so they reconnect to new rooms.
@@ -529,6 +690,7 @@ clearInterval(statTimer);
 clearInterval(rotateTimer);
 if (writeTimer) clearTimeout(writeTimer);
 await writeNow();
+await flushRaw();
 
 const done = completedRows();
 const liveRows = completedRows({ liveOnly: true });
