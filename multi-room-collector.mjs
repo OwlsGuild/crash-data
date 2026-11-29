@@ -232,7 +232,9 @@ function pushSample(row, s) {
     row._rich = true;
     richBudget--;
   }
-  const cap = row._rich ? 60 : 20;
+  // 40 (not 20): busy rounds emit 20+ OnBets pushes — a low cap truncates
+  // during betting and silently drops the later fly/crash samples
+  const cap = row._rich ? 60 : 40;
   if (row._samples.length < cap) row._samples.push(s);
 }
 
@@ -249,10 +251,11 @@ function exportSamples(row) {
   const ss = row._samples || [];
   if (!ss.length) return "";
   let pick = ss;
-  if (ss.length > 6 && !row._rich) {
+  if (ss.length > 7 && !row._rich) {
     const bet = ss.filter((s) => s.ph === "bet");
     const fly = ss.filter((s) => s.ph === "fly" || s.ph === "crash");
     const snap = ss.filter((s) => s.ph === "snap");
+    const crashes = ss.filter((s) => s.ph === "crash");
     const chosen = [];
     if (bet.length) {
       chosen.push(bet[0]); // window open
@@ -260,7 +263,8 @@ function exportSamples(row) {
       chosen.push(bet[bet.length - 1]); // close (≈ final n) — always kept
     }
     if (snap.length) chosen.push(snap[0]); // join snapshot
-    if (fly.length) chosen.push(fly[0], fly[fly.length - 1]); // climb start/end
+    if (fly.length) chosen.push(fly[0]); // climb start (carries first won)
+    if (crashes.length) chosen.push(crashes[crashes.length - 1]); // crash receipt
     pick = [...new Set(chosen)].sort((a, b) => a.t - b.t);
   }
   // rel anchor: betting-window open (bet_open_ts), else flight start, else first sample
@@ -331,6 +335,7 @@ function handleEvent(connIdx, target, args) {
       if (a.kx != null) {
         row._kx = a.kx;
         runKx = a.kx;
+        kxSeen.add(a.kx);
       }
       // fs[] = last 10 finished rounds of THIS room [{l, f}] — harvest as
       // history rows (same connection → same room attribution)
@@ -562,6 +567,10 @@ function toCSV({ liveOnly = false } = {}) {
 }
 
 // ---------- one connection (with close control) ----------
+// Guest invoke round-trip samples (client-receipt clock, one per connection)
+const rttSamples = [];
+const kxSeen = new Set();
+
 function connect(connIdx, deadline) {
   return new Promise((resolveConn) => {
     let ws;
@@ -575,6 +584,8 @@ function connect(connIdx, deadline) {
     let handshakeDone = false;
     let closed = false;
     let events = 0;
+    let guestSentAt = null;
+    let rttDone = false;
     const startedAt = Date.now();
 
     const finish = (why) => {
@@ -606,10 +617,16 @@ function connect(connIdx, deadline) {
 
         if (msg && typeof msg === "object" && Object.keys(msg).length === 0 && !handshakeDone) {
           handshakeDone = true;
+          guestSentAt = Date.now();
           ws.send(JSON.stringify({ type: 1, target: "Guest", arguments: [{ activity: 30, currency: 31 }] }) + SEP);
           continue;
         }
         if (msg.type === 7) { clearTimeout(timer); finish("server-close"); return; }
+        // RTT: Guest send → first hub response of any kind (type1 event or type3 completion)
+        if (!rttDone && guestSentAt != null && ((msg.type === 1 && msg.target) || msg.type === 3)) {
+          rttDone = true;
+          rttSamples.push(Date.now() - guestSentAt);
+        }
         if (msg.type === 1 && msg.target) {
           if (args.rawLog) pushRaw(msg.target, msg.arguments);
           events++;
@@ -795,6 +812,15 @@ console.log("\n===== DONE =====");
 console.log(`slot attempts:  ${totalAttempts}`);
 console.log(`rotations:      ${rotations}`);
 console.log(`close reasons:  ${[...closeReasons.entries()].map(([k, v]) => `${k}=${v}`).join(" ")}`);
+if (rttSamples.length) {
+  const s = [...rttSamples].sort((a, b) => a - b);
+  const q = (p) => s[Math.min(s.length - 1, Math.round(p * (s.length - 1)))];
+  console.log(
+    `guest RTT ms:   n=${s.length} min=${s[0]} p50=${q(0.5)} p90=${q(0.9)} p95=${q(0.95)} p99=${q(0.99)} max=${s[s.length - 1]}`,
+  );
+  console.log(`                (client-receipt clock: Guest send → first hub response; one sample per connection)`);
+}
+if (kxSeen.size) console.log(`kx seen:        ${[...kxSeen].join(", ")}`);
 console.log(`rooms (attributed): ${attributedRoomCount()} (merges: ${roomMerges}, ids issued: ${nextRoomId - 1})`);
 console.log(`rounds seen:    ${rounds.size}`);
 console.log(`completed:      ${done.length} (this run: ${liveRows.length})`);

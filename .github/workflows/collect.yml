@@ -46,6 +46,21 @@ jobs:
           STAMP="$(date -u +%Y-%m-%d_%H-%M)"
           OUT="data/crash_${STAMP}.csv"
           echo "Collecting ${MINUTES} min with ${CONNS} connections → ${OUT} (+ data/crash_all.csv)"
+          # salvage: background commit every 30 min so a cancel/timeout/runner
+          # death does not discard the whole collection window
+          (
+            while sleep 1800; do
+              git add data 2>/dev/null || true
+              if ! git diff --staged --quiet 2>/dev/null; then
+                git -c user.name="github-actions[bot]" \
+                    -c user.email="41898282+github-actions[bot]@users.noreply.github.com" \
+                    commit -m "wip: partial collect $(date -u +%FT%TZ)" >/dev/null 2>&1 || true
+                git pull --rebase origin main >/dev/null 2>&1 && git push >/dev/null 2>&1 || true
+                echo "[wip] partial data committed and pushed"
+              fi
+            done
+          ) &
+          WIP_PID=$!
           node multi-room-collector.mjs \
             --conns "${CONNS}" \
             --minutes "${MINUTES}" \
@@ -55,6 +70,7 @@ jobs:
             --raw-log data/events_sample.jsonl \
             --run-id "${STAMP}" \
             --rich-rounds 200
+          kill "$WIP_PID" 2>/dev/null || true
 
       - name: Commit results
         run: |
@@ -67,5 +83,5 @@ jobs:
           else
             ROWS=$(($(wc -l < data/crash_all.csv) - 1))
             git commit -m "data: collect ${ROWS} total rounds ($(date -u +%Y-%m-%dT%H:%M:%SZ))"
-            git push
+            git pull --rebase origin main && git push
           fi
