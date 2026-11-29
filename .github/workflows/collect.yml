@@ -27,7 +27,7 @@ concurrency:
 jobs:
   collect:
     runs-on: ubuntu-latest
-    # 300 min collect + setup/commit margin; GitHub hard limit is 360
+    # 300 min collect + setup/stop/commit margin; GitHub hard limit is 360
     timeout-minutes: 360
     steps:
       - name: Checkout
@@ -46,21 +46,55 @@ jobs:
           STAMP="$(date -u +%Y-%m-%d_%H-%M)"
           OUT="data/crash_${STAMP}.csv"
           echo "Collecting ${MINUTES} min with ${CONNS} connections → ${OUT} (+ data/crash_all.csv)"
-          # salvage: background commit every 30 min so a cancel/timeout/runner
-          # death does not discard the whole collection window
+          rm -f .wip-stop
+          # signal the salvage loop even if the collector dies mid-run
+          trap 'touch .wip-stop' EXIT
+
+          # salvage: commit+push every 30 min so a cancel/timeout/runner death
+          # does not discard the whole collection window.
+          # - every git op runs under `flock .git/wip.lock`, shared with the
+          #   final Commit step, so the two never race on .git/index.lock
+          #   (the 2026-11-29 exit-128 failures)
+          # - the loop checks .wip-stop every 10 s and again after taking the
+          #   lock, so it stops promptly and never starts a cycle after stop
+          # - push FIRST: `git pull --rebase` refuses the worktree the
+          #   collector keeps writing to, which is why the old loop's pushes
+          #   never landed while its echo claimed success
+          # - a leftover .git/index.lock seen under the flock is stale (a
+          #   bus-error'd git does not clean up) → remove it and continue
           (
-            while sleep 1800; do
-              git add data 2>/dev/null || true
-              if ! git diff --staged --quiet 2>/dev/null; then
-                git -c user.name="github-actions[bot]" \
-                    -c user.email="41898282+github-actions[bot]@users.noreply.github.com" \
-                    commit -m "wip: partial collect $(date -u +%FT%TZ)" >/dev/null 2>&1 || true
-                git pull --rebase origin main >/dev/null 2>&1 && git push >/dev/null 2>&1 || true
-                echo "[wip] partial data committed and pushed"
+            elapsed=0
+            while sleep 10; do
+              if [ -f .wip-stop ]; then exit 0; fi
+              elapsed=$((elapsed + 10))
+              if [ "$elapsed" -ge 1800 ]; then
+                elapsed=0
+                {
+                  flock -x 9 || exit 1
+                  if [ -f .wip-stop ]; then exit 0; fi
+                  rm -f .git/index.lock
+                  git rebase --abort 2>/dev/null || true
+                  git add data || true
+                  if ! git diff --staged --quiet; then
+                    git -c user.name="github-actions[bot]" \
+                        -c user.email="41898282+github-actions[bot]@users.noreply.github.com" \
+                        commit -m "wip: partial collect $(date -u +%FT%TZ)" || true
+                    if git push origin HEAD:main; then
+                      echo "[wip] partial data committed and pushed"
+                    elif git -c rebase.autoStash=true pull --rebase -Xtheirs origin main \
+                         && git push origin HEAD:main; then
+                      echo "[wip] rebased onto remote and pushed"
+                    else
+                      git rebase --abort 2>/dev/null || true
+                      echo "[wip] commit made locally; push FAILED — retried next cycle"
+                    fi
+                  fi
+                } 9>.git/wip.lock
               fi
             done
           ) &
           WIP_PID=$!
+
           node multi-room-collector.mjs \
             --conns "${CONNS}" \
             --minutes "${MINUTES}" \
@@ -70,18 +104,78 @@ jobs:
             --raw-log data/events_sample.jsonl \
             --run-id "${STAMP}" \
             --rich-rounds 200
-          kill "$WIP_PID" 2>/dev/null || true
+
+          # stop the salvage loop: signal it, wait for the current cycle
+          # (≤10 s idle), watchdog only in case it hangs
+          touch .wip-stop
+          ( sleep 180; kill -TERM "$WIP_PID" 2>/dev/null ) &
+          WATCHDOG=$!
+          wait "$WIP_PID" 2>/dev/null || true
+          # cancel the watchdog; its bare `sleep` child is harmless and
+          # exits at job cleanup
+          kill "$WATCHDOG" 2>/dev/null || true
+          # the loop is dead: any remaining index.lock is stale — wait
+          # briefly for an in-flight op, then drop it
+          for _ in $(seq 1 30); do
+            [ -f .git/index.lock ] || break
+            sleep 1
+          done
+          rm -f .git/index.lock
 
       - name: Commit results
+        if: always()
         run: |
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           mkdir -p data
-          git add data
-          if git diff --staged --quiet; then
-            echo "No changes to commit"
-          else
-            ROWS=$(($(wc -l < data/crash_all.csv) - 1))
-            git commit -m "data: collect ${ROWS} total rounds ($(date -u +%Y-%m-%dT%H:%M:%SZ))"
-            git pull --rebase origin main && git push
-          fi
+          touch .wip-stop
+          {
+            flock -x 9 || exit 1
+            rm -f .git/index.lock
+            git rebase --abort 2>/dev/null || true
+
+            committed=0
+            for attempt in 1 2 3 4 5; do
+              if ! git add data; then
+                echo "git add failed (attempt ${attempt})"
+                sleep 5
+                continue
+              fi
+              if git diff --staged --quiet; then
+                echo "No changes to commit"
+                committed=1
+                break
+              fi
+              ROWS=0
+              if [ -f data/crash_all.csv ]; then
+                ROWS=$(($(wc -l < data/crash_all.csv) - 1))
+              fi
+              if git commit -m "data: collect ${ROWS} total rounds ($(date -u +%Y-%m-%dT%H:%M:%SZ))"; then
+                committed=1
+                break
+              fi
+              echo "git commit failed (attempt ${attempt})"
+              sleep 5
+            done
+            if [ "$committed" != 1 ]; then
+              echo "commit failed after 5 attempts"
+              exit 1
+            fi
+
+            # tree is clean after add+commit → a plain rebase works here
+            for attempt in 1 2 3 4 5; do
+              if git push origin HEAD:main; then
+                echo "push OK"
+                exit 0
+              fi
+              echo "push rejected (attempt ${attempt}); pulling with rebase"
+              if git pull --rebase -Xtheirs origin main && git push origin HEAD:main; then
+                echo "rebased and pushed OK"
+                exit 0
+              fi
+              git rebase --abort 2>/dev/null || true
+              sleep $((attempt * 5))
+            done
+            echo "push failed after 5 attempts"
+            exit 1
+          } 9>.git/wip.lock
