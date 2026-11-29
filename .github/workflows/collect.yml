@@ -52,7 +52,9 @@ jobs:
             --out "${OUT}" \
             --merge-from data/crash_all.csv \
             --also data/crash_all.csv \
-            --raw-log data/events_sample.jsonl
+            --raw-log data/events_sample.jsonl \
+            --run-id "${STAMP}" \
+            --rich-rounds 200
 
       - name: Commit results
         run: |

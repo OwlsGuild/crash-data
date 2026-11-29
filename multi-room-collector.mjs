@@ -46,10 +46,15 @@ const COLUMNS = [
   "total_gain",
   "crash_coef",
   "room_id",
-  "start_ts",     // epoch ms: OnStart.ts (flight start), else registration t
-  "crash_ts",     // epoch ms: OnCrash.ts
-  "duration_ms",  // crash_ts - start_ts (growth time)
-  "n_samples",    // JSON: up to 6 timestamped live samples per round
+  "start_ts",      // epoch ms — OnStart.ts (flight start); fallback registration t
+  "crash_ts",      // epoch ms — OnCrash.ts
+  "duration_ms",   // crash_ts - start_ts (flight duration; 0..1h guard)
+  "kx",            // raw registration speed parameter (formula gainCoef = kx*1000)
+  "bet_open_ts",   // epoch ms — OnBetting.ts = betting-window open (n_samples rel anchor)
+  "bet_close_ts",  // epoch ms — OnStart.ts = betting close / flight start
+  "run_id",        // run stamp (UTC YYYY-MM-DD_HH-MM) — disambiguates room_id across runs
+  "n_samples",     // JSON (always last): up to 6 receipt-timestamped live samples/round
+                   //   (uncapped for the first --rich-rounds rounds)
 ];
 
 // ---------- args ----------
@@ -64,6 +69,8 @@ function parseArgs(argv) {
     mergeFrom: null,
     also: null,
     rawLog: null,
+    runId: null,
+    richRound: 0,
     rotateEvery: 25, // seconds between duplicate-recycling passes
   };
   for (let i = 0; i < argv.length; i++) {
@@ -76,13 +83,16 @@ function parseArgs(argv) {
     else if (a === "--merge-from") out.mergeFrom = argv[++i];
     else if (a === "--also") out.also = argv[++i];
     else if (a === "--raw-log") out.rawLog = argv[++i];
+    else if (a === "--run-id") out.runId = argv[++i];
+    else if (a === "--rich-rounds") out.richRound = Number(argv[++i]) || 0;
     else if (a === "--rotate-every") out.rotateEvery = Number(argv[++i]) || out.rotateEvery;
     else if (a === "--verbose" || a === "-v") out.verbose = true;
     else if (a === "--help" || a === "-h") {
       console.log(
         "Usage: node multi-room-collector.mjs [--conns N] [--minutes M] [--out file.csv]\n" +
         "       [--stamp] [--merge] [--merge-from path] [--also path]\n" +
-        "       [--raw-log events.jsonl] [--rotate-every SEC] [--verbose]",
+        "       [--raw-log events.jsonl] [--run-id ID] [--rich-rounds N]\n" +
+        "       [--rotate-every SEC] [--verbose]",
       );
       process.exit(0);
     }
@@ -90,6 +100,15 @@ function parseArgs(argv) {
   return out;
 }
 const args = parseArgs(process.argv.slice(2));
+
+// run identity: UTC stamp (matches workflow filename stamp so rows join to files)
+const RUN_ID =
+  args.runId ||
+  (() => {
+    const d = new Date();
+    const p = (n) => String(n).padStart(2, "0");
+    return `${d.getUTCFullYear()}-${p(d.getUTCMonth() + 1)}-${p(d.getUTCDate())}_${p(d.getUTCHours())}-${p(d.getUTCMinutes())}`;
+  })();
 
 let outPath = resolve(args.out);
 if (args.stamp) {
@@ -175,23 +194,37 @@ function attributedRoomCount() {
   return roots.size;
 }
 
+// first --rich-rounds rounds keep their FULL sample sequence (uncapped export)
+let richBudget = args.richRound > 0 ? args.richRound : 0;
+// last registration kx seen this run (payload speed param; assumed run-constant)
+let runKx = null;
+
 function ensure(id) {
   id = Number(id);
   if (Number.isNaN(id)) return null;
   if (!rounds.has(id)) {
-    rounds.set(id, {
+    const row = {
       stageId: id,
       bets_amount: null,
       players_count: null,
       total_gain: null,
       crash_coef: null,
       _events: 0,
-      _startTs: null,   // epoch ms — flight start (OnStart.ts, fallback reg.t)
-      _betOpenTs: null, // epoch ms — betting window open (OnBetting.ts)
-      _crashTs: null,   // epoch ms — crash moment (OnCrash.ts)
-      _samples: [],     // live [{t, ph, n, bid, won, f?, ts?}] receipt-time ms
-      _nsRaw: null,     // seeded n_samples JSON string (from --merge-from)
-    });
+      _startTs: null,    // epoch ms — flight start (OnStart.ts, fallback reg.t)
+      _betOpenTs: null,  // epoch ms — betting window open (OnBetting.ts)
+      _betCloseTs: null, // epoch ms — betting close / flight start (OnStart.ts)
+      _crashTs: null,    // epoch ms — crash moment (OnCrash.ts)
+      _kx: null,         // raw registration kx for this round
+      _samples: [],      // live [{t, ph, n, bid, won, f?, ts?}] receipt-time ms
+      _nsRaw: null,      // seeded n_samples JSON string (from --merge-from)
+      _runId: null,      // seeded run_id (from --merge-from)
+      _rich: false,      // full uncapped samples for first N rounds
+    };
+    if (richBudget > 0) {
+      row._rich = true;
+      richBudget--;
+    }
+    rounds.set(id, row);
     order.push(id);
   }
   return rounds.get(id);
@@ -199,7 +232,8 @@ function ensure(id) {
 
 function pushSample(row, s) {
   if (!row._samples) row._samples = [];
-  if (row._samples.length < 20) row._samples.push(s);
+  const cap = row._rich ? 60 : 20;
+  if (row._samples.length < cap) row._samples.push(s);
 }
 
 /**
@@ -215,7 +249,7 @@ function exportSamples(row) {
   const ss = row._samples || [];
   if (!ss.length) return "";
   let pick = ss;
-  if (ss.length > 6) {
+  if (ss.length > 6 && !row._rich) {
     const bet = ss.filter((s) => s.ph === "bet");
     const fly = ss.filter((s) => s.ph === "fly" || s.ph === "crash");
     const snap = ss.filter((s) => s.ph === "snap");
@@ -223,22 +257,26 @@ function exportSamples(row) {
     if (bet.length) {
       chosen.push(bet[0]); // window open
       if (bet.length >= 3) chosen.push(bet[Math.floor(bet.length / 2)]); // mid-window
-      chosen.push(bet[bet.length - 1]); // close (≈ final n)
+      chosen.push(bet[bet.length - 1]); // close (≈ final n) — always kept
     }
     if (snap.length) chosen.push(snap[0]); // join snapshot
     if (fly.length) chosen.push(fly[0], fly[fly.length - 1]); // climb start/end
     pick = [...new Set(chosen)].sort((a, b) => a.t - b.t);
   }
-  const t0 = row._startTs != null ? row._startTs : pick[0].t;
+  // rel anchor: betting-window open (bet_open_ts), else flight start, else first sample
+  const t0 =
+    row._betOpenTs != null ? row._betOpenTs
+    : row._startTs != null ? row._startTs
+    : pick[0].t;
   const slim = pick.map((s) => ({
     rel: s.t - t0,
-    t: s.t,
+    t: s.t, // client receipt time (epoch ms) — NOT server time
     ph: s.ph,
     ...(s.n != null ? { n: s.n } : {}),
     ...(s.bid != null ? { bid: s.bid } : {}),
     ...(s.won != null ? { won: s.won } : {}),
     ...(s.f != null ? { f: s.f } : {}),
-    ...(s.ts != null ? { ts: s.ts } : {}),
+    ...(s.ts != null ? { ts: s.ts } : {}), // server ts when the event carried one
   }));
   return JSON.stringify(slim);
 }
@@ -286,6 +324,11 @@ function handleEvent(connIdx, target, args) {
       if (a.p != null) row.crash_coef = a.p;
       // server round-start timestamp (used in client: Date.now() - e.t)
       if (a.t != null && row._startTs == null) row._startTs = a.t;
+      // speed parameter for the growth formula (gainCoef = kx * 1000)
+      if (a.kx != null) {
+        row._kx = a.kx;
+        runKx = a.kx;
+      }
       pushSample(row, {
         t: Date.now(), ph: "snap",
         n: a.n ?? null, bid: a.bid ?? null, won: a.won ?? null,
@@ -305,7 +348,10 @@ function handleEvent(connIdx, target, args) {
       });
       break;
     case "OnStart":
-      if (a.ts != null) row._startTs = a.ts;
+      if (a.ts != null) {
+        row._startTs = a.ts;
+        row._betCloseTs = a.ts; // betting closes exactly when flight starts
+      }
       pushSample(row, {
         t: Date.now(), ph: "open",
         f: a.f ?? null, ts: a.ts ?? null,
@@ -351,7 +397,8 @@ function completedRows({ liveOnly = false } = {}) {
       stageId: r.stageId,
       bets_amount: r.bets_amount,
       players_count: r.players_count,
-      total_gain: r.total_gain != null ? r.total_gain : 0,
+      // null stays null → "" in CSV: EMPTY = never observed, 0 = literal zero payout
+      total_gain: r.total_gain,
       crash_coef: r.crash_coef,
       room_id: r._merged ? (r._room ?? "") : roomOf(r.stageId),
       start_ts: r._startTs != null ? r._startTs : "",
@@ -361,6 +408,10 @@ function completedRows({ liveOnly = false } = {}) {
         r._crashTs > r._startTs && r._crashTs - r._startTs <= 3600000
           ? r._crashTs - r._startTs
           : "", // guard: rounds last minutes; rejects unit mismatches/garbage
+      kx: r._kx ?? runKx ?? "",
+      bet_open_ts: r._betOpenTs != null ? r._betOpenTs : "",
+      bet_close_ts: r._betCloseTs != null ? r._betCloseTs : "",
+      run_id: r._runId ?? (r._merged ? "" : RUN_ID),
       n_samples: exportSamples(r),
     }))
     .sort((a, b) => a.stageId - b.stageId);
@@ -393,28 +444,53 @@ async function loadExistingCsv(path) {
   try {
     const text = await readFile(path, "utf8");
     const lines = text.split(/\r?\n/).filter((l) => l.trim());
+    if (lines.length < 2) return 0;
+    // header-name mapping → tolerates every historical layout
+    // (6-col room-only, 10-col with n_samples mid-row, current 14-col)
+    const cols = splitCsvLine(lines[0]);
+    const ix = (name) => cols.indexOf(name);
+    const iStage = ix("stageId");
+    const iBet = ix("bets_amount");
+    const iN = ix("players_count");
+    const iWon = ix("total_gain");
+    const iCoef = ix("crash_coef");
+    const iRoom = ix("room_id");
+    const iStart = ix("start_ts");
+    const iCrash = ix("crash_ts");
+    const iKx = ix("kx");
+    const iBOpen = ix("bet_open_ts");
+    const iBClose = ix("bet_close_ts");
+    const iRun = ix("run_id");
+    const iSamp = ix("n_samples");
+    if (iStage < 0 || iCoef < 0) return 0;
+    const num = (p, i) => (i < 0 || p[i] === "" || p[i] == null ? null : Number(p[i]));
     for (const line of lines.slice(1)) {
-      const parts = splitCsvLine(line);
-      if (parts.length < 5) continue;
-      const id = Number(parts[0]);
+      const p = splitCsvLine(line);
+      if (p.length <= iStage) continue;
+      const id = Number(p[iStage]);
       if (!Number.isFinite(id)) continue;
       const row = ensure(id);
       if (!row) continue;
       if (row.crash_coef != null) continue;
-      const num = (s) => (s === "" || s == null ? null : Number(s));
-      row.bets_amount = num(parts[1]);
-      row.players_count = num(parts[2]);
-      row.total_gain = num(parts[3]);
-      row.crash_coef = num(parts[4]);
+      row.bets_amount = num(p, iBet);
+      row.players_count = num(p, iN);
+      row.total_gain = num(p, iWon);
+      row.crash_coef = num(p, iCoef);
       row._merged = true; // seeded from a previous run, not observed live
-      if (parts.length >= 6 && parts[5] !== "") {
-        const rm = Number(parts[5]);
-        if (Number.isFinite(rm)) row._room = rm;
-      }
-      if (parts.length >= 7 && parts[6] !== "") row._startTs = num(parts[6]);
-      if (parts.length >= 8 && parts[7] !== "") row._crashTs = num(parts[7]);
-      // duration is recomputed from ts; n_samples (index 9) passes through
-      if (parts.length >= 10 && parts[9] !== "") row._nsRaw = parts[9];
+      const rm = num(p, iRoom);
+      if (rm != null) row._room = rm;
+      const st = num(p, iStart);
+      if (st != null) row._startTs = st;
+      const ct = num(p, iCrash);
+      if (ct != null) row._crashTs = ct;
+      const kx = num(p, iKx);
+      if (kx != null) row._kx = kx;
+      const bo = num(p, iBOpen);
+      if (bo != null) row._betOpenTs = bo;
+      const bc = num(p, iBClose);
+      if (bc != null) row._betCloseTs = bc;
+      if (iRun >= 0 && p[iRun]) row._runId = p[iRun];
+      if (iSamp >= 0 && p[iSamp]) row._nsRaw = p[iSamp];
       loaded++;
     }
   } catch (e) {
@@ -590,6 +666,8 @@ console.log(`  rotate every: ${args.rotateEvery}s`);
 console.log(`  output:       ${outPath}${alsoPath && alsoPath !== outPath ? `\n  cumulative:   ${alsoPath}` : ""}`);
 console.log(`  seed from:    ${seedPath || "(none)"}`);
 console.log(`  raw log:      ${args.rawLog || "(off)"}`);
+console.log(`  run id:       ${RUN_ID}`);
+console.log(`  rich rounds:  ${args.richRound || 0} (full uncapped samples)`);
 console.log("");
 
 if (seedPath) {
